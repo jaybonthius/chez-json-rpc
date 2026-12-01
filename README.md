@@ -1,6 +1,6 @@
 # chez-json-rpc
 
-JSON-RPC 2.0 messages and `Content-Length` framing, as language servers and debug adapters speak them, for threaded Chez Scheme 10.4.1. Two R6RS libraries: `(json-rpc framing)` reads and writes frames from pieces of bytes or from a port, and `(json-rpc)` reads, checks and writes JSON-RPC 2.0 messages with [chez-json](https://github.com/jaybonthius/chez-json)'s `(json)`. Neither starts a thread: matching answers to requests, timeouts and cancelling belong to the program that uses them.
+JSON-RPC 2.0 messages, with `Content-Length` framing as language servers and debug adapters speak them and line framing as ACP agents and MCP servers on standard streams speak them, for threaded Chez Scheme 10.4.1. Two R6RS libraries: `(json-rpc framing)` reads and writes frames and lines from pieces of bytes or from a port, and `(json-rpc)` reads, checks and writes JSON-RPC 2.0 messages with [chez-json](https://github.com/jaybonthius/chez-json)'s `(json)`. Neither starts a thread: matching answers to requests, timeouts and cancelling belong to the program that uses them.
 
 ```scheme
 (import (chezscheme) (json-rpc framing) (json-rpc))
@@ -57,6 +57,20 @@ A **frame error** is a header line after the `Content-Length:` line longer than 
 | `(body->frame body)` | the header and `body` as one bytevector |
 | `frame-max-length` | thread parameter, default 256 MiB (268435456): the longest body read |
 | `frame-reader?`, `frame-error?`, `&frame-error` | the predicates and the condition type, a child of `&error` with a who and a message |
+
+## Lines: `(json-rpc framing)`
+
+In line framing each message is one line: a body, then a line feed, which a body never holds. Only a line feed ends a line, so the bytes of U+2028 inside a JSON string never do; a carriage return before it is not part of the body, and empty lines are skipped. A line whose body is longer than `frame-max-length` is a frame error: its bytes are dropped as they arrive, never held, and reading goes on after its line feed.
+
+| Form | What it does |
+|---|---|
+| `(make-line-reader)` | a reader of lines from pieces of bytes, for a stream read from its start. It takes `frame-max-length` as it is when it is made, and belongs to one stream and one thread |
+| `(make-mid-stream-line-reader [skipped])` | a reader for a stream followed from an offset that may fall inside a line: the bytes before the first line feed go to `skipped`, a procedure of a bytevector, as they arrive, and by default are dropped |
+| `(line-reader-read! reader bytes)` | the list of what `bytes` completes, oldest first: for each line a pair of its body, a fresh bytevector, or in its place a `&frame-error` condition, and the stream offset after its line feed, counted from the reader's first byte. It keeps an unfinished line for the next call and never changes `bytes` |
+| `(line-reader-held reader)` | the bytes of the unfinished line the reader holds, a fresh bytevector, empty when there are none, so a program can say what a stream that ended mid-line cut off |
+| `(read-line-frame port)` | one body from a binary input port, blocking, or the end-of-file object; a last line without its line feed is dropped. It reads no further than its line. For a line longer than `frame-max-length` it consumes the line, then raises `&frame-error`, so the next call reads on |
+| `(body->line body)` | `body` and a line feed as one bytevector; raises `&frame-error` when `body` holds a line feed |
+| `line-reader?` | the predicate |
 
 ## Messages: `(json-rpc)`
 

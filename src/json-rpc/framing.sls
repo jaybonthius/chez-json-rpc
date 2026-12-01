@@ -2,8 +2,10 @@
   (export
     ;; Reading
     make-frame-reader frame-reader? frame-reader-read! read-frame
+    make-line-reader make-mid-stream-line-reader line-reader? line-reader-read! line-reader-held
+    read-line-frame
     ;; Writing
-    body->frame
+    body->frame body->line
     ;; Limits and errors
     frame-max-length &frame-error frame-error?)
   (import (chezscheme))
@@ -335,4 +337,147 @@
            [frame (make-bytevector (fx+ (bytevector-length header) (bytevector-length body)))])
       (bytevector-copy! header 0 frame 0 (bytevector-length header))
       (bytevector-copy! body 0 frame (bytevector-length header) (bytevector-length body))
-      frame)))
+      frame))
+
+  (define-record-type (line-reader new-line-reader line-reader?)
+    (sealed #t)
+    (fields
+      (immutable skipped)
+      (immutable max-length)
+      (mutable offset)
+      (mutable skipping?)
+      (mutable dropping?)
+      (mutable held-parts)
+      (mutable held-length))
+    (protocol
+      (lambda (new)
+        (lambda (skipped skipping?)
+          (new skipped (frame-max-length) 0 skipping? #f '() 0)))))
+
+  (define (make-line-reader) (new-line-reader ignore-bytes #f))
+
+  (define make-mid-stream-line-reader
+    (case-lambda
+      [() (make-mid-stream-line-reader ignore-bytes)]
+      [(skipped)
+       (unless (procedure? skipped)
+         (assertion-violationf 'make-mid-stream-line-reader "~s is not a procedure" skipped))
+       (new-line-reader skipped #t)]))
+
+  (define (check-line-reader who r)
+    (unless (line-reader? r)
+      (assertion-violationf who "~s is not a line reader" r)))
+
+  (define (line-too-long who max-length)
+    (frame-error who "line longer than frame-max-length, ~s" max-length))
+
+  (define (forget-held! r)
+    (line-reader-held-parts-set! r '())
+    (line-reader-held-length-set! r 0))
+
+  ;; A line's body may be frame-max-length bytes and still end in the CR
+  ;; of a CRLF, so one byte more is held before the line is known to be
+  ;; too long.
+  (define (hold! r bytes start end)
+    (unless (fx= start end)
+      (let ([held-length (fx+ (line-reader-held-length r) (fx- end start))])
+        (if (fx> held-length (fx+ (line-reader-max-length r) 1))
+            (begin
+              (forget-held! r)
+              (line-reader-dropping?-set! r #t))
+            (begin
+              (line-reader-held-parts-set! r (cons (bytevector-copy-range bytes start end) (line-reader-held-parts r)))
+              (line-reader-held-length-set! r held-length))))))
+
+  (define (copy-held! r target)
+    (let loop ([parts (line-reader-held-parts r)] [end (line-reader-held-length r)])
+      (unless (null? parts)
+        (let* ([part (car parts)] [start (fx- end (bytevector-length part))])
+          (bytevector-copy! part 0 target start (bytevector-length part))
+          (loop (cdr parts) start)))))
+
+  (define (end-line! r bytes start lf-at)
+    (let* ([held-length (line-reader-held-length r)]
+           [line-length (fx+ held-length (fx- lf-at start))]
+           [last (cond
+                   [(fx> lf-at start) (bytevector-u8-ref bytes (fx- lf-at 1))]
+                   [(fx> held-length 0)
+                    (let ([part (car (line-reader-held-parts r))]) (bytevector-u8-ref part (fx- (bytevector-length part) 1)))]
+                   [else #f])]
+           [body-length (if (eqv? last cr) (fx- line-length 1) line-length)])
+      (let ([result
+             (cond
+               [(fx= body-length 0) #f]
+               [(fx> body-length (line-reader-max-length r))
+                (line-too-long 'line-reader-read! (line-reader-max-length r))]
+               [else
+                (let ([line (make-bytevector line-length)])
+                  (copy-held! r line)
+                  (bytevector-copy! bytes start line held-length (fx- lf-at start))
+                  (bytevector-truncate! line body-length))])])
+        (forget-held! r)
+        result)))
+
+  (define (line-reader-read! r bytes)
+    (check-line-reader 'line-reader-read! r)
+    (unless (bytevector? bytes)
+      (assertion-violationf 'line-reader-read! "~s is not a bytevector" bytes))
+    (let ([n (bytevector-length bytes)] [base (line-reader-offset r)])
+      (line-reader-offset-set! r (+ base n))
+      (let loop ([i 0] [out '()])
+        (let ([lf-at (find-lf bytes i n)])
+          (cond
+            [(not lf-at)
+             (cond
+               [(line-reader-skipping? r)
+                (unless (fx= i n) ((line-reader-skipped r) (bytevector-copy-range bytes i n)))]
+               [(line-reader-dropping? r) (void)]
+               [else (hold! r bytes i n)])
+             (reverse out)]
+            [(line-reader-skipping? r)
+             (line-reader-skipping?-set! r #f)
+             (unless (fx= i lf-at) ((line-reader-skipped r) (bytevector-copy-range bytes i lf-at)))
+             (loop (fx+ lf-at 1) out)]
+            [(line-reader-dropping? r)
+             (line-reader-dropping?-set! r #f)
+             (loop (fx+ lf-at 1)
+                   (cons (cons (line-too-long 'line-reader-read! (line-reader-max-length r)) (+ base lf-at 1)) out))]
+            [else
+             (let ([line (end-line! r bytes i lf-at)])
+               (loop (fx+ lf-at 1) (if line (cons (cons line (+ base lf-at 1)) out) out)))])))))
+
+  (define (line-reader-held r)
+    (check-line-reader 'line-reader-held r)
+    (let ([held (make-bytevector (line-reader-held-length r))])
+      (copy-held! r held)
+      held))
+
+  ;; Reads byte by byte, so the port is never read past the line and the
+  ;; next call starts where this one stopped.
+  (define (read-line-frame port)
+    (unless (and (input-port? port) (binary-port? port))
+      (assertion-violationf 'read-line-frame "~s is not a binary input port" port))
+    (let ([max-length (frame-max-length)])
+      (let-values ([(out extract) (open-bytevector-output-port)])
+        (let loop ([line-length 0] [last #f])
+          (let ([b (get-u8 port)])
+            (cond
+              [(eof-object? b) b]
+              [(fx= b lf)
+               (let ([body-length (if (eqv? last cr) (fx- line-length 1) line-length)] [line (extract)])
+                 (cond
+                   [(fx> body-length max-length) (raise (line-too-long 'read-line-frame max-length))]
+                   [(fx= body-length 0) (loop 0 #f)]
+                   [else (bytevector-truncate! line body-length)]))]
+              [else
+               (when (fx<= line-length max-length) (put-u8 out b))
+               (loop (fx+ line-length 1) b)]))))))
+
+  (define (body->line body)
+    (unless (bytevector? body)
+      (assertion-violationf 'body->line "~s is not a bytevector" body))
+    (when (find-lf body 0 (bytevector-length body))
+      (raise (frame-error 'body->line "a body holds a line feed")))
+    (let ([line (make-bytevector (fx+ (bytevector-length body) 1) lf)])
+      (bytevector-copy! body 0 line 0 (bytevector-length body))
+      line)))
